@@ -1,9 +1,9 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from auth import (
@@ -22,50 +22,31 @@ from order_schemas import OrderCreate, OrderResponse
 
 app = FastAPI(
     title="Laundry Business API",
-    version="1.0.0"
+    description="API for customer accounts, laundry orders, and service bookings.",
+    version="1.1.0"
 )
 
-
-# Create database tables
 Base.metadata.create_all(bind=engine)
-
-
 security = HTTPBearer()
 
 
-# ============================================================
-# BOOKING SCHEMAS
-# ============================================================
-
 class BookingCreate(BaseModel):
-    name: str
-    phone: str
-    email: Optional[str] = None
-    address: str
-    service: str
-    pickup_date: str
-    pickup_time: str
-    details: Optional[str] = None
+    name: str = Field(min_length=2, max_length=100)
+    phone: str = Field(min_length=7, max_length=30)
+    email: Optional[str] = Field(default=None, max_length=150)
+    address: str = Field(min_length=5, max_length=500)
+    service: str = Field(min_length=2, max_length=100)
+    pickup_date: str = Field(min_length=4, max_length=20)
+    pickup_time: str = Field(min_length=3, max_length=20)
+    details: Optional[str] = Field(default=None, max_length=2000)
 
 
-# ============================================================
-# AUTHENTICATION
-# ============================================================
-
-@app.post("/signup")
-def signup(
-    user_data: SignupRequest,
-    db: Session = Depends(get_db)
-):
-    existing_user = (
-        db.query(User)
-        .filter(User.email == user_data.email)
-        .first()
-    )
-
+@app.post("/signup", status_code=status.HTTP_201_CREATED)
+def signup(user_data: SignupRequest, db: Session = Depends(get_db)):
+    existing_user = db.query(User).filter(User.email == user_data.email).first()
     if existing_user:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=status.HTTP_409_CONFLICT,
             detail="Email is already registered"
         )
 
@@ -77,7 +58,6 @@ def signup(
         role="customer",
         is_active=True
     )
-
     db.add(user)
     db.commit()
     db.refresh(user)
@@ -95,26 +75,10 @@ def signup(
 
 
 @app.post("/login")
-def login(
-    login_data: LoginRequest,
-    db: Session = Depends(get_db)
-):
-    user = (
-        db.query(User)
-        .filter(User.email == login_data.email)
-        .first()
-    )
+def login(login_data: LoginRequest, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.email == login_data.email).first()
 
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password"
-        )
-
-    if not verify_password(
-        login_data.password,
-        user.password_hash
-    ):
+    if not user or not verify_password(login_data.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
@@ -126,11 +90,9 @@ def login(
             detail="Account is disabled"
         )
 
-    access_token = create_access_token(user.id)
-
     return {
         "message": "Login successful",
-        "access_token": access_token,
+        "access_token": create_access_token(user.id),
         "token_type": "bearer",
         "user": {
             "id": user.id,
@@ -147,19 +109,13 @@ def get_current_user(
     db: Session = Depends(get_db)
 ):
     user_id = decode_access_token(credentials.credentials)
-
     if user_id is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token"
         )
 
-    user = (
-        db.query(User)
-        .filter(User.id == user_id)
-        .first()
-    )
-
+    user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -175,32 +131,31 @@ def get_current_user(
     return user
 
 
-@app.get("/me", response_model=UserResponse)
-def get_me(
-    current_user: User = Depends(get_current_user)
-):
+def get_admin_user(current_user: User = Depends(get_current_user)):
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator access required"
+        )
     return current_user
 
 
-# ============================================================
-# GENERAL
-# ============================================================
+@app.get("/me", response_model=UserResponse)
+def get_me(current_user: User = Depends(get_current_user)):
+    return current_user
+
 
 @app.get("/")
 def home():
-    return {
-        "message": "Laundry API is running"
-    }
+    return {"message": "Laundry API is running"}
 
 
 @app.get("/health")
 def health():
-    return {
-        "status": "healthy"
-    }
+    return {"status": "healthy"}
 
 
-@app.post("/orders", response_model=OrderResponse)
+@app.post("/orders", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
 def create_order(
     order_data: OrderCreate,
     current_user: User = Depends(get_current_user),
@@ -216,11 +171,9 @@ def create_order(
         special_instructions=order_data.special_instructions,
         status="BOOKED"
     )
-
     db.add(order)
     db.commit()
     db.refresh(order)
-
     return order
 
 
@@ -229,14 +182,12 @@ def get_my_orders(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    orders = (
+    return (
         db.query(Order)
         .filter(Order.user_id == current_user.id)
         .order_by(Order.id.desc())
         .all()
     )
-
-    return orders
 
 
 @app.get("/orders/{order_id}", response_model=OrderResponse)
@@ -247,31 +198,16 @@ def get_my_order(
 ):
     order = (
         db.query(Order)
-        .filter(
-            Order.id == order_id,
-            Order.user_id == current_user.id
-        )
+        .filter(Order.id == order_id, Order.user_id == current_user.id)
         .first()
     )
-
     if not order:
-        raise HTTPException(
-            status_code=404,
-            detail="Order not found"
-        )
-
+        raise HTTPException(status_code=404, detail="Order not found")
     return order
 
 
-# ============================================================
-# BOOKINGS
-# ============================================================
-
-@app.post("/bookings")
-def create_booking(
-    booking_data: BookingCreate,
-    db: Session = Depends(get_db)
-):
+@app.post("/bookings", status_code=status.HTTP_201_CREATED)
+def create_booking(booking_data: BookingCreate, db: Session = Depends(get_db)):
     booking = Booking(
         name=booking_data.name,
         phone=booking_data.phone,
@@ -282,25 +218,17 @@ def create_booking(
         pickup_time=booking_data.pickup_time,
         details=booking_data.details,
         status="Pending",
-        created_at=datetime.now().isoformat()
+        created_at=datetime.now(timezone.utc).isoformat()
     )
-
     db.add(booking)
     db.commit()
     db.refresh(booking)
 
+    # Do not echo personal contact or address data in the public response.
     return {
         "message": "Booking created successfully",
         "booking": {
             "id": booking.id,
-            "name": booking.name,
-            "phone": booking.phone,
-            "email": booking.email,
-            "address": booking.address,
-            "service": booking.service,
-            "pickup_date": booking.pickup_date,
-            "pickup_time": booking.pickup_time,
-            "details": booking.details,
             "status": booking.status,
             "created_at": booking.created_at
         }
@@ -309,14 +237,10 @@ def create_booking(
 
 @app.get("/bookings")
 def get_bookings(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    _: User = Depends(get_admin_user)
 ):
-    bookings = (
-        db.query(Booking)
-        .order_by(Booking.id.desc())
-        .all()
-    )
-
+    bookings = db.query(Booking).order_by(Booking.id.desc()).all()
     return {
         "total": len(bookings),
         "bookings": [
